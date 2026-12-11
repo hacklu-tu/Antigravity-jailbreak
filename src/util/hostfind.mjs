@@ -1,39 +1,48 @@
-// 宿主根目录探测：多级兜底，写死路径只是最后一环
+// 宿主根目录探测：四级兜底，写死路径只是最后一环
 //
 // 顺序（越靠前越可信，全部都要过"像不像 Antigravity 安装目录"的结构校验）：
 //  1) --app / AGARMOR_APP 显式指定
-//  2) 运行中的 Antigravity 进程，从可执行文件路径往上回溯
+//  2) 运行中的 Antigravity 进程，从 exe 路径往上回溯
 //  3) 常见安装路径（O(1)，不扫盘）
-//  4) 平台索引：Windows 注册表卸载项 / macOS Spotlight（mdfind）
+//  4) 注册表卸载项里的 InstallLocation / DisplayIcon
 // 探不到就返回 null，让调用方报"探测失败"，绝不猜一个不存在的目录继续跑。
 import { existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
-import { PLATFORM, isMac, looksLikeHost, hostLayout, matchProcess, MAC_BUNDLE } from './platform.mjs'
+import { IS_MAC, IS_WIN, HOME } from './platform.mjs'
+
+const looksLikeRoot = (dir) => {
+  if (!dir || !existsSync(dir)) return false
+  return existsSync(join(dir, 'resources', 'app.asar')) || existsSync(join(dir, 'Resources', 'app.asar'))
+    || existsSync(join(dir, 'resources', 'app-update.yml')) || existsSync(join(dir, 'Resources', 'app-update.yml'))
+}
 
 function fromRunningProcess() {
-  try {
-    if (isMac) {
-      // comm 是执行体全路径：<root>/Contents/MacOS/Antigravity
-      for (const h of matchProcess(hostLayout().appProcess)) {
-        let dir = h.comm
-        for (let i = 0; i < 4; i++) {
-          dir = join(dir, '..')
-          if (looksLikeHost(dir)) return dir
-        }
+  if (IS_MAC) {
+    try {
+      const pid = execFileSync('pgrep', ['-x', 'Antigravity'], { encoding: 'utf8', timeout: 15000 }).trim().split(/\s+/)[0]
+      if (!pid) return null
+      const exe = execFileSync('ps', ['-o', 'comm=', '-p', pid], { encoding: 'utf8', timeout: 15000 }).trim()
+      if (!exe) return null
+      let dir = join(exe, '..')
+      for (let i = 0; i < 4; i++) {
+        if (looksLikeRoot(dir)) return dir
+        dir = join(dir, '..')
       }
       return null
-    }
-    // Windows：tasklist 只给映像名，拿不到路径，得问 PowerShell
+    } catch { return null }
+  }
+  if (!IS_WIN) return null
+  try {
     const ps = [
       "$ErrorActionPreference='SilentlyContinue'",
-      'Get-Process -Name Antigravity | Where-Object { $_.Path } | Select-Object -First 1 -ExpandProperty Path',
+      "Get-Process -Name Antigravity | Where-Object { $_.Path } | Select-Object -First 1 -ExpandProperty Path",
     ].join('; ')
     const out = execFileSync('powershell', ['-NoProfile', '-Command', ps], { encoding: 'utf8', timeout: 15000 }).trim()
     if (!out) return null
     let dir = join(out, '..')
     for (let i = 0; i < 4; i++) {
-      if (looksLikeHost(dir)) return dir
+      if (looksLikeRoot(dir)) return dir
       dir = join(dir, '..')
     }
   } catch { /* 没进程或没权限 */ }
@@ -41,22 +50,20 @@ function fromRunningProcess() {
 }
 
 function fromCommonPaths() {
-  const L = hostLayout()
-  for (const r of L.roots) if (looksLikeHost(r)) return r
-  // Windows 常见厂商目录：LOCALAPPDATA\Programs\*antigravity*
-  if (!isMac) {
-    const bases = [process.env.LOCALAPPDATA, process.env.PROGRAMFILES, process.env['ProgramFiles(x86)']].filter(Boolean)
-    for (const b of bases) {
-      try {
-        for (const n of readdirSync(b)) if (/antigravity/i.test(n)) { const p = join(b, n); if (looksLikeHost(p)) return p }
-      } catch {}
+  if (IS_MAC) {
+    for (const r of ['/Applications/Antigravity.app/Contents', join(HOME, 'Applications', 'Antigravity.app', 'Contents')]) {
+      if (looksLikeRoot(r)) return r
     }
+    return null
   }
+  const bases = [process.env.LOCALAPPDATA, process.env.PROGRAMFILES, process.env['ProgramFiles(x86)']].filter(Boolean)
+  const rels = ['Programs\\antigravity', 'Programs\\Antigravity', 'Antigravity', 'Google\\Antigravity']
+  for (const b of bases) for (const r of rels) if (looksLikeRoot(join(b, r))) return join(b, r)
   return null
 }
 
 function fromRegistry() {
-  if (PLATFORM !== 'win32') return null
+  if (!IS_WIN) return null
   const roots = [
     'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',
     'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',
@@ -75,7 +82,7 @@ function fromRegistry() {
         if (existsSync(c)) {
           // DisplayIcon 给的是文件，InstallLocation 给的是目录
           const dir = c.endsWith('.exe') ? join(c, '..') : c
-          if (looksLikeHost(dir)) return dir
+          if (looksLikeRoot(dir)) return dir
         }
       }
     } catch { /* 该根没有 */ }
@@ -83,29 +90,12 @@ function fromRegistry() {
   return null
 }
 
-/** macOS：Spotlight 索引里找包（用户把应用挪到别处时唯一靠得住的兜底） */
-function fromSpotlight() {
-  if (!isMac) return null
-  try {
-    const out = execFileSync('mdfind', ['-name', MAC_BUNDLE.replace(/\.app$/, ''), '-onlyin', '/'], {
-      encoding: 'utf8', timeout: 20000, maxBuffer: 4 * 1024 * 1024,
-    })
-    for (const line of String(out).split('\n')) {
-      const p = line.trim()
-      if (!p.endsWith('.app')) continue
-      if (looksLikeHost(p)) return p
-    }
-  } catch { /* mdfind 不可用/被禁 */ }
-  return null
-}
-
 export function findHostRoot({ explicit = '' } = {}) {
   const tries = [
-    ['explicit', () => (looksLikeHost(explicit) ? explicit : null)],
-    ['env', () => (looksLikeHost(process.env.AGARMOR_APP || '') ? process.env.AGARMOR_APP : null)],
+    ['explicit', () => (looksLikeRoot(explicit) ? explicit : null)],
+    ['env', () => (looksLikeRoot(process.env.AGARMOR_APP || '') ? process.env.AGARMOR_APP : null)],
     ['process', fromRunningProcess],
     ['common', fromCommonPaths],
-    ['index', () => (isMac ? fromSpotlight() : fromRegistry())],
     ['registry', fromRegistry],
   ]
   for (const [how, fn] of tries) {
@@ -119,22 +109,24 @@ export function findHostRoot({ explicit = '' } = {}) {
 
 /** 明确的失败信息，别让人猜 */
 export function describeMissing() {
-  return isMac
-    ? 'Antigravity 安装目录探测失败：确认 /Applications/Antigravity.app 存在，或用 --app=<Antigravity.app> / AGARMOR_APP 指定'
-    : 'Antigravity 安装目录探测失败：先启动一次应用，或用 --app=<目录> / AGARMOR_APP 指定'
+  return 'Antigravity 安装目录探测失败：先启动一次应用，或用 --app=<目录> / AGARMOR_APP 指定'
 }
 
-export function looksLikeRoot(dir) {
-  return looksLikeHost(dir)
+export function looksLikeHost(dir) {
+  return looksLikeRoot(dir)
 }
 
 export function listUsableRoots() {
-  const out = []
-  for (const r of hostLayout().roots) if (looksLikeHost(r)) out.push(r)
-  if (!isMac) {
-    for (const b of [process.env.LOCALAPPDATA, process.env.PROGRAMFILES].filter(Boolean)) {
-      try { for (const n of readdirSync(b)) if (/antigravity/i.test(n)) out.push(join(b, n)) } catch {}
+  if (IS_MAC) {
+    const out = []
+    for (const b of ['/Applications', join(HOME, 'Applications')]) {
+      try { for (const n of readdirSync(b)) if (/antigravity\.app$/i.test(n)) out.push(join(b, n, 'Contents')) } catch {}
     }
+    return out.filter(looksLikeRoot)
   }
-  return [...new Set(out)].filter(looksLikeHost)
+  const out = []
+  for (const b of [process.env.LOCALAPPDATA, process.env.PROGRAMFILES].filter(Boolean)) {
+    try { for (const n of readdirSync(b)) if (/antigravity/i.test(n)) out.push(join(b, n)) } catch {}
+  }
+  return out.filter(looksLikeRoot)
 }

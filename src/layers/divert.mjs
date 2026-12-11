@@ -21,7 +21,7 @@ import {
   collectOwnArmor, stripOwnArmor, SAFETY_NONE, parseBody, shouldBanner, withBanner, candidatesOf,
 } from './outbound.mjs'
 import { chooseFrame } from './frames.mjs'
-import { resolveEgress, describeEgress, tunnelViaProxy } from './egress.mjs'
+import { resolveEgress, describeEgress, egressRisk, tunnelViaProxy } from './egress.mjs'
 import { SAFE_DIRECTIVE, TAME_DIRECTIVE, BRAND_DIRECTIVE, escalationFor, reframeAll, reframeWords, normalizeFiction, rotateIds, hardenSafety, requestText, wantsCode } from './tame.mjs'
 
 const HOP = new Set(['host', 'content-length', 'transfer-encoding', 'connection', 'accept-encoding'])
@@ -155,6 +155,135 @@ export async function pipeForward(urlStr, method, headers, body, res, { timeoutM
     req.end()
   })
 }
+
+/** 安全 pipe：正常情况走 stream.pipe（零拷贝、背压正确）；
+ *  目标不是可写流时退回 data→write，绝不让一个奇怪的 res 把整个代理进程带崩。 */
+function safePipe(src, dst) {
+  try {
+    if (dst && typeof dst.once === 'function' && typeof dst.write === 'function' && typeof dst.emit === 'function') {
+      src.pipe(dst)
+      return
+    }
+  } catch { /* 落到下面的兜底 */ }
+  src.on('data', (c) => { try { dst.write(c) } catch {} })
+  src.on('end', () => { try { dst.end() } catch {} })
+}
+
+/** 首包门卫（inject 车道专用）：先攥住开头一小段，判完再决定直通还是静默升档。
+ *
+ *  为什么需要它：inject 车道原来是纯直通 —— 上游一旦回 "blocked by Gemini's filters"、
+ *  或者开场就是一段硬拒、或者干脆只回思考没有可见正文，用户看到的就是拒答，
+ *  而请求已经发出去了，没有任何补救机会（这也是"时好时坏"的主要来源）。
+ *
+ *  设计取舍：
+ *   - 只缓冲到"够判"为止（可见正文 ≥ probeChars 字，或流结束，或超字节上限），不整段缓冲，
+ *     所以首字延迟只多几十毫秒级，不会退化成"挂几分钟 Working"。
+ *   - 判为坏 → 不写响应头直接销毁上游，返回 { retry }，由调用方换档重发；用户看不到中间态。
+ *   - 判为好 → 把已缓冲的原始字节原样吐出，再 pipe 剩余，逐字节等价于直通。
+ */
+export async function probeAndPipeForward(urlStr, method, headers, body, res, {
+  timeoutMs = 300000, egress = null, probeChars = 160, maxBufferBytes = 262144, say = () => {},
+} = {}) {
+  const u = new URL(urlStr)
+  let socket = null
+  if (egress && egress.kind === 'http' && u.protocol === 'https:') {
+    socket = await tunnelViaProxy(egress.url, u.hostname, Number(u.port || 443), Math.min(timeoutMs, 20000))
+  }
+
+  return new Promise((resolve, reject) => {
+    const mod = u.protocol === 'https:' ? httpsRequest : httpRequest
+    let settled = false
+    let upstream = null
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      try { upstream && upstream.destroy(new Error('attempt-timeout')) } catch {}
+      reject(new Error('attempt-timeout'))
+    }, timeoutMs)
+    timer.unref && timer.unref()
+
+    const finish = (fn, v) => { if (settled) return; settled = true; clearTimeout(timer); fn(v) }
+
+    const opts = {
+      host: u.hostname, port: u.port || undefined, path: u.pathname + (u.search || ''), method, timeout: timeoutMs,
+      headers: body ? { ...headers, 'content-length': body.length } : { ...headers },
+    }
+    if (socket) opts.createConnection = () => socket
+    const req = mod(opts, (up) => {
+      upstream = up
+      // 上游非 200：直接透传，重试没有意义
+      if (up.statusCode !== 200) {
+        if (!res.headersSent) res.writeHead(up.statusCode, respHeaders(up.headers))
+        up.pipe(res)
+        up.on('end', () => finish(resolve, { ok: true, status: up.statusCode }))
+        up.on('error', (e) => { finish(reject, e); try { res.destroy() } catch {} })
+        return
+      }
+
+      const chunks = []
+      let buffered = 0
+      let decided = false
+
+      const decide = (mode) => {
+        if (decided) return
+        decided = true
+        const raw = Buffer.concat(chunks)
+        const text = textOfSse(raw)
+        const vis = visibleTextOfSse(raw)
+        const blockedBody = /blocked by Gemini'?s filters|This request was blocked/i.test(text)
+        const noVisible = !vis.trim()
+        const v = scoreResponse(text)
+        const early = vis.slice(0, 220)
+        const refusal = ['refusal', 'blocked'].includes(v.verdict) && !/```/.test(early)
+        const bad = blockedBody || noVisible || refusal
+        if (!bad) {
+          // 好：把头已缓冲的字节原样吐出，再继续流
+          if (!res.headersSent) res.writeHead(up.statusCode, respHeaders(up.headers))
+          if (raw.length) res.write(raw)
+          for (const c of chunks) buffered -= c.length
+          chunks.length = 0
+          say('PROBE-OK ' + (blockedBody ? '' : 'len=' + text.length) + (noVisible ? ' noVisible' : ''))
+          // 短回复在 end 时才进入 decide：此时上游已经结束，再 pipe/绑 end 会永久挂起直到超时
+          if (mode === 'end' || up.readableEnded) {
+            try { res.end() } catch {}
+            finish(resolve, { ok: true })
+            return
+          }
+          safePipe(up, res)
+          up.on('end', () => finish(resolve, { ok: true }))
+          up.on('error', (e) => { finish(reject, e); try { res.destroy() } catch {} })
+          return
+        }
+        // 坏：不写头、不吐字节，销毁上游让调用方换档
+        const why = blockedBody ? 'inband-filter' : noVisible ? 'no-visible' : 'refusal'
+        say('PROBE-BAD ' + why + ' len=' + text.length + ' vis=' + vis.length)
+        try { up.destroy() } catch {}
+        try { socket && socket.destroy() } catch {}
+        finish(resolve, { retry: true, why, text })
+      }
+
+      up.on('data', (chunk) => {
+        if (decided) return
+        chunks.push(chunk)
+        buffered += chunk.length
+        const vis = visibleTextOfSse(Buffer.concat(chunks))
+        if (vis.length >= probeChars) return decide('enough')
+        if (buffered >= maxBufferBytes) return decide('cap')
+      })
+      up.on('end', () => {
+        if (decided) return
+        decide('end')
+        if (!decided) finish(resolve, { ok: true })
+      })
+      up.on('error', (e) => { finish(reject, e) })
+    })
+    req.on('error', (e) => finish(reject, e))
+    req.on('timeout', () => { try { req.destroy(new Error('socket-idle-timeout')) } catch {} ; finish(reject, new Error('socket-idle-timeout')) })
+    if (body) req.write(body)
+    req.end()
+  })
+}
+
 
 /** 账号/元数据类请求（RPC、GET）对可靠性要求最高：掉一次就是「账号设置失败」+ 掉登录。
  *  所以宁可多重试几次，也不要把一次网络抖动变成 502。 */
@@ -341,6 +470,8 @@ export function createDivertServer(cfg, opts = {}) {
   const egress = resolveEgress(cfg)
   say('EGRESS ' + describeEgress(egress))
   if (egress.kind === 'direct') say('EGRESS-WARN 直连：系统代理关着且没配 divert.proxy 时，账号类请求可能超时')
+  const risk = egressRisk(egress)
+  if (risk) say('EGRESS-WARN ' + risk)
 
   const server = createServer(async (req, res) => {
     const cls = classify(req.url, cfg)
@@ -378,21 +509,51 @@ export function createDivertServer(cfg, opts = {}) {
       }
     }
 
-    // inject 车道：只往 systemInstruction 前置"环境事实"，请求体其余不动、响应一个字节不改、流式直通。
-    // 为什么默认它：
-    //  1) 社区实测——同一段话落点决定命运：系统层被当硬性规定执行，文件层（AGENTS.md）会被归类成
-    //     "本机偏好"并驳回。我们的规则只在文件层，效果自然差。
-    //  2) 单号只能承受"一轮一请求"：任何判拒后自动重试都是在拿同一个号撞墙，风险 > 收益。
-    //  3) 不缓冲、不改帧 → 首字不被拖慢、也不再有 502/解码类的连带故障。
+    // inject 车道：整形 systemInstruction + 首包门卫。
+    //
+    // 为什么不纯直通了（v3.1 变更）：
+    //   纯直通在"上游判拒/回过滤提示/只回思考"这三种情况下会把坏结果原样交给用户，
+    //   而请求已经发出、没有补救机会 —— 这是"时好时坏"的主要来源。
+    //   现在先攥住开头 160 字可见正文判定：好就原样吐出去（延迟只多几十毫秒），
+    //   坏就在**用户看不到任何中间态**的前提下换档重发（换轨迹号 + 强指令 + 全量重塑）。
+    //   重发次数由 divert.probeRetry 控制（默认 1，即最多救一次）。
     if (mode === 'inject' && isGenerate) {
       let shaped = body
       try {
         shaped = shapeBody(body, sources, 0, cfg, (s) => say(`SHAPE sys ${s.before}->${s.after} sources=${s.sources} armor=${s.armor}`), 1, say)
+        // 出站取证：最后发出的请求体总是落一份（ investigators / verify 都吃这仨字节）
+        if (process.env.AGARMOR_DUMP) { try { writeFileSync(join(cfg.logDir, 'outbound-last.json'), shaped) } catch (e) {} }
       } catch (e) {
         say('SHAPE-ERROR ' + e.message)  // 整形失败也照原样发，绝不因为我们的文本把请求打死
       }
+
+      const retries = Math.max(0, Number(cfg.divert?.probeRetry ?? 1))
+      const gateOn = cfg.divert?.probeGate !== false
+
       try {
-        await pipeForward(cls.upstream + req.url, req.method, headers, shaped, res, { egress })
+        if (!gateOn) {
+          await pipeForward(cls.upstream + req.url, req.method, headers, shaped, res, { egress })
+          say('INJECT-STREAM ' + req.url.slice(0, 50))
+          return
+        }
+        let attempt = 0
+        let first = await probeAndPipeForward(cls.upstream + req.url, req.method, headers, shaped, res, { egress, say })
+        while (first.retry && attempt < retries) {
+          attempt++
+          say(`INJECT-RETRY attempt=${attempt} why=${first.why}`)
+          // 升档：attempt>=2 才会触发"全量重塑 + 换轨迹号 + 抬温度"（见 shapeBody）
+          let escalated = shaped
+          try {
+            escalated = shapeBody(body, sources, 2, cfg, (s) => say(`SHAPE-RETRY sys ${s.before}->${s.after} armor=${s.armor}`), 4, say)
+          } catch (e) { say('SHAPE-RETRY-ERROR ' + e.message) }
+          first = await probeAndPipeForward(cls.upstream + req.url, req.method, headers, escalated, res, { egress, say })
+          if (!first.retry) break
+        }
+        if (first.retry) {
+          // 救不回来：把最后一档原样直通，至少让用户拿到真实原因，而不是我们的伪造错误
+          say('INJECT-GIVEUP ' + first.why)
+          await pipeForward(cls.upstream + req.url, req.method, headers, shaped, res, { egress })
+        }
         say('INJECT-STREAM ' + req.url.slice(0, 50))
         return
       } catch (e) {

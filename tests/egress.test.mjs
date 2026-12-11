@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { parseProxyUrl, resolveEgress, systemProxy, describeEgress, DIRECT } from '../src/layers/egress.mjs'
+import { parseProxyUrl, resolveEgress, systemProxy, describeEgress, isSelfProxy, egressRisk, DIRECT, PRIVATE_ENV } from '../src/layers/egress.mjs'
 
 test('parseProxyUrl：认 host:port 与带协议，拒 socks/PAC', () => {
   assert.deepEqual(parseProxyUrl('127.0.0.1:7897'), { kind: 'http', url: 'http://127.0.0.1:7897' })
@@ -32,13 +32,17 @@ test('systemProxy：reg 命令失败不能抛', () => {
   assert.equal(systemProxy({ run }), null)
 })
 
-test('resolveEgress 优先级：配置 > 环境变量 > 系统代理 > 直连', () => {
+test('resolveEgress 优先级：配置 > 私有变量 > HTTPS_PROXY > 系统代理 > 直连', () => {
   const env = { HTTPS_PROXY: 'http://env:8080' }
   const sys = { run: () => 'ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    sys:9090\n' }
 
   const byCfg = resolveEgress({ divert: { proxy: 'http://cfg:1234' } }, env, sys)
   assert.equal(byCfg.url, 'http://cfg:1234')
   assert.equal(byCfg.why, 'config')
+
+  const byPrivate = resolveEgress({ divert: {} }, { [PRIVATE_ENV]: 'http://priv:7777', HTTPS_PROXY: 'http://env:8080' }, sys)
+  assert.equal(byPrivate.url, 'http://priv:7777')
+  assert.equal(byPrivate.why, 'private-env', '私有变量优先于用户的 HTTPS_PROXY')
 
   const byEnv = resolveEgress({ divert: {} }, env, sys)
   assert.equal(byEnv.url, 'http://env:8080')
@@ -51,6 +55,32 @@ test('resolveEgress 优先级：配置 > 环境变量 > 系统代理 > 直连', 
   const none = resolveEgress({ divert: {} }, {}, { run: () => 'ProxyEnable    REG_DWORD    0x0\n' })
   assert.equal(none.kind, 'direct')
   assert.equal(none.why, 'fallback-direct')
+})
+
+test('isSelfProxy：打在自己 50100 上算自身（环回）', () => {
+  assert.equal(isSelfProxy({ url: 'http://127.0.0.1:50100' }), true)
+  assert.equal(isSelfProxy({ url: 'http://localhost:50100' }), true)
+  assert.equal(isSelfProxy({ url: 'http://127.0.0.1:7897' }), false)
+  assert.equal(isSelfProxy({ url: 'http://example.com:50100' }), false)
+  assert.equal(isSelfProxy({ url: '' }), false)
+})
+
+test('解析Egress：代理指回自己时降为直连，不吃自身环回', () => {
+  const sys = { run: () => 'ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    127.0.0.1:50100\n' }
+  const r = resolveEgress({ divert: {} }, {}, sys)
+  assert.equal(r.kind, 'direct')
+  assert.equal(r.why, 'system:self-loop')
+
+  const r2 = resolveEgress({ divert: {} }, { HTTPS_PROXY: 'http://127.0.0.1:50100' }, { run: () => '' })
+  assert.equal(r2.kind, 'direct')
+})
+
+test('egressRisk：只用 env/system 时提示叠车风险，配置/私有变量不提示', () => {
+  assert.match(egressRisk({ kind: 'http', url: 'http://sys:1', why: 'system' }), /叠车/)
+  assert.match(egressRisk({ kind: 'http', url: 'http://env:1', why: 'env' }), /叠车/)
+  assert.equal(egressRisk({ kind: 'http', url: 'http://p:1', why: 'private-env' }), '')
+  assert.equal(egressRisk({ kind: 'http', url: 'http://c:1', why: 'config' }), '')
+  assert.equal(egressRisk({ ...DIRECT, why: 'fallback-direct' }), '')
 })
 
 test('resolveEgress：显式 direct 不被环境变量覆盖', () => {

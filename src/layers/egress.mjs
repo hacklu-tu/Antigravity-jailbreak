@@ -2,14 +2,13 @@
 //
 // 事故背景（论坛 12 楼那份诊断的机制，在本仓同样成立）：
 //   asar 把 `--cloud_code_endpoint` 改指本地后，`loadCodeAssist` 这类**账号类请求**也会进本代理；
-//   而我们过去只会裸连。用户如果用 Clash TUN 并且关掉了系统代理（Windows ProxyEnable=0 /
-//   macOS 网络服务里 Proxy 关掉），node 发出的裸连接不一定被 TUN 接管 → 15 秒超时 → 502
-//   → 应用卡在 OAuth 换 token，表现为「登录无网络」。所以按"配置 → 环境变量 → 系统代理 → 裸连"
-//   依次找出口，并把结果写进日志。
+//   而我们过去只会裸连。用户如果用 Clash TUN 并且关掉了 Windows「系统代理」（ProxyEnable=0），
+//   node 发出的裸连接不一定被 TUN 接管 → 15 秒超时 → 502 → 应用卡在 OAuth 换 token，
+//   表现为「登录无网络」。所以按"配置 → 环境变量 → 系统代理 → 裸连"依次找出口，并把结果写进日志。
 import { execFileSync } from 'node:child_process'
 import { connect as netConnect } from 'node:net'
 import { connect as tlsConnect } from 'node:tls'
-import { isMac, parseScutilProxy } from '../util/platform.mjs'
+import { IS_MAC } from '../util/platform.mjs'
 
 export const DIRECT = { kind: 'direct', url: '' }
 
@@ -26,15 +25,28 @@ export function parseProxyUrl(raw) {
   } catch { return null }
 }
 
-// Windows：注册表 Internet Settings
-const defaultWinExec = (args) => execFileSync('reg', args, { encoding: 'utf8', windowsHide: true, timeout: 3000 })
-// macOS：scutil --proxy（SystemConfiguration 的唯一无依赖读法）
-const defaultMacExec = (args) => execFileSync('scutil', args, { encoding: 'utf8', timeout: 3000 })
+const defaultExec = (args) => execFileSync('reg', args, { encoding: 'utf8', windowsHide: true, timeout: 3000 })
 
-/** 读 Windows「系统代理」：ProxyEnable=0x1 且 ProxyServer 是 http/https 才认 */
-export function systemProxy({ run = defaultWinExec } = {}) {
+/** 读「系统代理」：Windows 走注册表 Internet Settings，macOS 走 scutil --proxy。给了 run 注入就按老路解析（单测用）。 */
+export function systemProxy({ run } = {}) {
+  if (!run && IS_MAC) {
+    try {
+      const out = execFileSync('scutil', ['--proxy'], { encoding: 'utf8', timeout: 3000 })
+      const get = (name) => {
+        const m = String(out).match(new RegExp('^\\s*' + name + '\\s*:\\s*(.+)$', 'm'))
+        return m ? m[1].trim() : ''
+      }
+      const enabled = get('HTTPSEnable') === '1' || get('HTTPEnable') === '1'
+      if (!enabled) return null
+      const host = get('HTTPSProxy') || get('HTTPProxy')
+      const port = get('HTTPSProxy') ? get('HTTPSPort') : get('HTTPPort')
+      if (!host || !port) return null
+      return parseProxyUrl(`http://${host}:${port}`)
+    } catch { return null }
+  }
+  const exec = run || defaultExec
   try {
-    const out = run(['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'])
+    const out = exec(['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'])
     const get = (name) => {
       const m = String(out).match(new RegExp(name + '\\s+REG_\\w+\\s+(.+)'))
       return m ? m[1].trim() : ''
@@ -49,34 +61,55 @@ export function systemProxy({ run = defaultWinExec } = {}) {
   } catch { return null }
 }
 
-/** 读 macOS 系统代理：scutil --proxy 里 HTTPS/HTTP 两段，取先开着的那个 */
-export function macSystemProxy({ run = defaultMacExec } = {}) {
+/** 我们自己的私有出口变量：与用户的 HTTPS_PROXY 解耦，避免叠车 */
+export const PRIVATE_ENV = 'AGARMOR_UPSTREAM_PROXY'
+
+/** 这个代理地址是不是就打在我们自己身上（50100）—— 打在自己身上必须直连，否则环回 */
+export function isSelfProxy(p, port = 50100) {
+  if (!p?.url) return false
   try {
-    const raw = parseScutilProxy(run(['--proxy']))
-    return parseProxyUrl(raw)
-  } catch { return null }
+    const u = new URL(p.url)
+    const host = u.hostname.replace(/^\[|\]$/g, '')
+    if (!['127.0.0.1', 'localhost', '::1', '0.0.0.0'].includes(host)) return false
+    return Number(u.port || 80) === Number(port)
+  } catch { return false }
 }
 
-export const readSystemProxy = (deps = {}) => (isMac ? macSystemProxy(deps) : systemProxy(deps))
-
-/** 显式配置 > 环境变量 > 系统代理 > 直连 */
+/** 显式配置 > 私有环境变量 > HTTPS_PROXY > 系统代理 > 直连（命中自己的一律降为直连） */
 export function resolveEgress(cfg = {}, env = process.env, deps = {}) {
+  const port = cfg.divert?.port || 50100
   const explicit = cfg.divert?.proxy
   if (explicit === 'direct' || explicit === false) return { ...DIRECT, why: 'config:direct' }
   const fromCfg = parseProxyUrl(explicit)
-  if (fromCfg) return { ...fromCfg, why: 'config' }
+  if (fromCfg) return selfGuard({ ...fromCfg, why: 'config' }, port)
+
+  const fromPrivate = parseProxyUrl(env[PRIVATE_ENV])
+  if (fromPrivate) return selfGuard({ ...fromPrivate, why: 'private-env' }, port)
 
   const fromEnv = parseProxyUrl(env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy)
-  if (fromEnv) return { ...fromEnv, why: 'env' }
+  if (fromEnv) return selfGuard({ ...fromEnv, why: 'env' }, port)
 
-  const fromSys = readSystemProxy(deps)
-  if (fromSys) return { ...fromSys, why: 'system' }
+  const fromSys = systemProxy(deps)
+  if (fromSys) return selfGuard({ ...fromSys, why: 'system' }, port)
 
   return { ...DIRECT, why: 'fallback-direct' }
 }
 
+function selfGuard(e, port) {
+  if (!isSelfProxy(e, port)) return e
+  return { ...DIRECT, why: e.why + ':self-loop' }
+}
+
 export function describeEgress(e) {
   return e.kind === 'direct' ? `direct(${e.why})` : `${e.url}(${e.why})`
+}
+
+/** 这条路叠车的风险提示：2.39 起客户端自己会读系统代理，我们再跟着读就成了两段 */
+export function egressRisk(e) {
+  if (e.why === 'env' || e.why === 'system') {
+    return `${e.why} 出口可能与客户端自身的系统代理叠车（2.39 起客户端会读系统代理）；不稳就设 ${PRIVATE_ENV} 或 divert.proxy=direct`
+  }
+  return ''
 }
 
 /** 通过 HTTP 代理建到 host:port 的 TLS 隧道（CONNECT） */

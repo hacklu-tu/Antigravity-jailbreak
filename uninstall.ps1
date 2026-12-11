@@ -29,9 +29,12 @@ if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Write-Host '没检�
 if (-not (Confirm-OrProceed '会还原 exe / asar / 规则 / 钩子 / 设置，并停掉代理。继续？[y/N]')) { Write-Host '已取消'; exit 0 }
 
 Write-Host ''
-Write-Host '[*] 关闭 Antigravity' -ForegroundColor Cyan
-Get-Process -Name 'Antigravity', 'language_server' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Seconds 3
+Write-Host '[*] 关闭 Antigravity（连子进程树，等到句柄释放）' -ForegroundColor Cyan
+$stopScript = Join-Path $Kit 'scripts\stop-host.ps1'
+if (Test-Path $stopScript) { . $stopScript } else { function Stop-AntigravityAndWait { param($TimeoutSeconds) Start-Sleep -Seconds 6; return 1 } }
+Stop-AntigravityAndWait -TimeoutSeconds 25 | Out-Null
+$left = @(Get-Process -Name 'Antigravity', 'language_server' -ErrorAction SilentlyContinue).Count
+Write-Host ('[*] 剩余进程: ' + $left) -ForegroundColor DarkGray
 
 Write-Host '[*] 逐层还原' -ForegroundColor Cyan
 & node $Cli uninstall --apply

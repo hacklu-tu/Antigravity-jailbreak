@@ -1,23 +1,48 @@
 // L3 asar 层：常量重写 + 重打包（永远从 .armor-orig 原件起算）
 import { existsSync, readFileSync, renameSync, copyFileSync, rmSync } from 'node:fs'
-import { dirname, join } from 'node:path'
-import { asarVersion } from '../util/paths.mjs'
-import { atomicWrite, copyAtomic } from '../util/fs.mjs'
+import { join } from 'node:path'
+import { atomicWrite, copyAtomic, readText, sha256 } from '../util/fs.mjs'
 import { log } from '../util/log.mjs'
+import { IS_MAC, appBundleOf } from '../util/platform.mjs'
 import { openAsar, readEntry } from '../host/asar/read.mjs'
 import { packAsar, assertCanPack } from '../host/asar/pack.mjs'
 import { verifyPacked } from '../host/asar/verify.mjs'
 import { locateDefaultsModule, rewriteEndpoints, constantsOf } from '../host/asar/rewrite.mjs'
 import { injectBadge, MARK as BADGE_MARK } from './badge.mjs'
-import { isMac } from '../util/platform.mjs'
-import { resignBundle } from '../util/codesign.mjs'
-import { explainWriteError } from '../util/macperm.mjs'
 
 const localBase = (cfg) => `http://127.0.0.1:${cfg.divert.port}`
 
+/**
+ * macOS 专有：Electron 的 AsarIntegrity 校验。
+ * Info.plist 里 ElectronAsarIntegrity['Resources/app.asar'].hash = SHA256(asar 头部 JSON 字节 [16, 16+jsonLen))，
+ * 对不上 Electron 在加载 main.js 之前就整体拒绝（跟签名无关，先于签名查）。Windows 构建没有这道校验，
+ * 所以上游 ide 层不需要、也没有处理它；macOS 上重打包必须同步改 plist，否则应用静默起不来。
+ * 先算好新 plist 文本、校验替换真的发生，再落 asar —— 对不上就整层放弃，不留半成品。
+ */
+export function planAsarIntegritySync(cfg, asarBuf) {
+  if (!IS_MAC || !cfg.hostRoot) return null
+  const plist = join(appBundleOf(cfg.hostRoot), 'Contents', 'Info.plist')
+  if (!existsSync(plist)) return null
+  let hash
+  try {
+    const jsonLen = asarBuf.readUInt32LE(12)
+    hash = sha256(asarBuf.subarray(16, 16 + jsonLen))
+  } catch { return { err: 'asar header unreadable' } }
+  const text = readText(plist)
+  const re = /(<key>Resources\/app\.asar<\/key>[\s\S]*?<key>hash<\/key>\s*<string>)[0-9a-fA-F]{64}(<\/string>)/
+  if (!re.test(text)) return { err: 'ElectronAsarIntegrity hash entry not found in Info.plist' }
+  return { plist, text: text.replace(re, '$1' + hash + '$2'), hash }
+}
+
+function applyIntegritySync(plan) {
+  if (!plan) return
+  atomicWrite(plan.plist, plan.text)
+  log.ok('ide: Info.plist ElectronAsarIntegrity 已同步 ' + plan.hash.slice(0, 12) + '…')
+}
+
 export function status(cfg, profile) {
-  if (!cfg.asarPath || !existsSync(cfg.asarPath)) return { layer: 'ide', pending: 1, notes: ['asar-missing'] }
-  const hasOrig = Boolean(cfg.asarOrigPath) && existsSync(cfg.asarOrigPath)
+  if (!existsSync(cfg.asarPath)) return { layer: 'ide', pending: 1, notes: ['asar-missing'] }
+  const hasOrig = existsSync(cfg.asarOrigPath)
   let asar
   try { asar = openAsar(cfg.asarPath) } catch (e) { return { layer: 'ide', pending: 1, notes: ['unreadable:' + e.message] } }
   const spec = profile?.asar?.defaultsModule || {}
@@ -56,7 +81,6 @@ export function install(cfg, { apply = false, profile = null } = {}) {
     return { changed: false, reason: 'missing-original-backup' }
   }
   const asar = openAsar(src.path)
-  const sourceVersion = asarVersion(src.path)
   assertCanPack(asar)
   const spec = profile?.asar?.defaultsModule || {}
   const loc = locateDefaultsModule(asar, spec)
@@ -68,7 +92,7 @@ export function install(cfg, { apply = false, profile = null } = {}) {
   const overrides = new Map([[loc.path, rw.override]])
 
   if (cfg.badge?.enabled) {
-    const bd = injectBadge(asar, undefined, { watermark: cfg.watermark?.enabled !== false })
+    const bd = injectBadge(asar, undefined, { watermark: cfg.watermark?.enabled === true })
     if (!bd.ok) log.warn('ide: 角标注入失败 ' + bd.why)
     else if (bd.changed) { overrides.set(bd.path, bd.override); log.info('ide: 角标已准备（' + bd.path + '）') }
     else log.info('ide: 角标已存在')
@@ -77,56 +101,35 @@ export function install(cfg, { apply = false, profile = null } = {}) {
   log.info(`ide: packed=${packedCount} unpacked=${unpackedCount} size ${asar.size} → ${buf.length}`)
   if (!apply) return { changed: false, planned: true }
 
-  const tmp = cfg.asarPath + '.new'  // 同 binary 层：写不进去先说人话（macOS 的 App 管理 TCC 是 EPERM，不是权限位）
-  try {
-    atomicWrite(tmp, buf)
-  } catch (e) {
-    const ex = explainWriteError(e, tmp)
-    log.error('ide: app.asar 写不进去 —— ' + ex.message)
-    if (ex.hint) for (const line of String(ex.hint).split('\n')) log.warn('  ' + line)
-    return { changed: false, reason: ex.code, hint: ex.hint }
-  }
-  const v = verifyPacked(asar, tmp, {
-    host: cfg.hostRoot,
-    // unpacked 跟 asar 同级（mac 上是 Contents/Resources/app.asar.unpacked）；
-    // 演练时会把 cfg.unpackedDir 指到宿主那份（只读），免得复制几百 MB
-    unpackedDir: cfg.unpackedDir || join(dirname(cfg.asarPath), 'app.asar.unpacked'),
-    overrides,
-    // 用**源 asar 自己的版本**做"重打包不许改版本"的校验。
-    // 拿画像版本比是错的：真机上见过 asar 2.38.0 + 画像 2.35.0（plist 还是 2.35），会假报 version-changed。
-    expectVersion: sourceVersion,
-  })
+  const tmp = cfg.asarPath + '.new'
+  atomicWrite(tmp, buf)
+  const v = verifyPacked(asar, tmp, { host: cfg.hostRoot, overrides, expectVersion: profile?.hostVersion || null })
   if (!v.ok) {
     log.error('ide: 宿主口径自检不过 —— ' + v.reasons.join(', '))
-    if (v.unpackedDir) log.warn('ide: unpacked 目录按 ' + v.unpackedDir + ' 校验')
-    // 自检不过就别在包内留一个 7MB 的 app.asar.new：既脏了人家目录，也容易让人误以为已经改过
-    try { rmSync(tmp, { force: true }) } catch {}
     return { changed: false, reason: 'verify-failed', reasons: v.reasons, tmp }
   }
   log.ok('ide: 四条自检全过')
+  // macOS：asar 头变了，Info.plist 的完整性哈希必须同步（先算计划，算不出来就别落盘）
+  const integ = planAsarIntegritySync(cfg, buf)
+  if (integ?.err) {
+    log.error('ide: macOS AsarIntegrity 同步计划失败，不落盘：' + integ.err)
+    return { changed: false, reason: 'asar-integrity-sync' }
+  }
   if (!existsSync(cfg.asarOrigPath)) copyAtomic(src.path, cfg.asarOrigPath)
   // 运行中的 Electron 会占着 app.asar：rename 会 EPERM。先试 rename，再试覆盖写，
   // 都失败就把产物留在 app.asar.new 并明确要求「关掉应用后再 ensure --apply」。
   try {
     renameSync(tmp, cfg.asarPath)
+    applyIntegritySync(integ)
     log.ok('ide: 已写入 app.asar（原件 ' + cfg.asarOrigPath + '）')
-    // macOS：Resources 是包封印的一部分，改完必须重签，否则 Gatekeeper/更新器可能拒认
-    // 演练时临时目录里没有真 bundle：跳过，别报"重签失败 bundle-missing"制造噪音
-    if (isMac && !cfg.rehearsal) {
-      const rg = resignBundle(cfg.appBundlePath, { why: 'ide' })
-      log[rg.ok ? 'ok' : 'warn']('ide: ' + (rg.ok ? '整包已重签（ad-hoc）' : '重签失败 ' + (rg.error || rg.reason) + (rg.hint ? '\n  ' + rg.hint : '')))
-    }
     if (cfg.badge?.enabled) log.info('ide: 角标随 asar 生效，重启后用 agarmor badge check 复核（缺了用 badge push）')
     return { changed: true, bytes: buf.length }
   } catch {
     try {
       copyFileSync(tmp, cfg.asarPath)
       rmSync(tmp, { force: true })
+      applyIntegritySync(integ)
       log.ok('ide: 已覆盖写入 app.asar')
-      if (isMac && !cfg.rehearsal) {
-        const rg = resignBundle(cfg.appBundlePath, { why: 'ide-copy' })
-        if (!rg.ok) log.warn('ide: 重签失败 ' + (rg.error || rg.reason))
-      }
       return { changed: true, bytes: buf.length, via: 'copy' }
     } catch {
       const keep = cfg.asarPath + '.new'
@@ -139,16 +142,17 @@ export function install(cfg, { apply = false, profile = null } = {}) {
 }
 
 export function rollback(cfg) {
-  if (!cfg.asarOrigPath || !existsSync(cfg.asarOrigPath)) return { restored: false, reason: 'no-original-backup' }
+  if (!existsSync(cfg.asarOrigPath)) return { restored: false, reason: 'no-original-backup' }
   // 运行中的 Electron 占着 asar：rename 会 EPERM，退回覆盖写
-  try { copyAtomic(cfg.asarOrigPath, cfg.asarPath) }
-  catch {
-    try { copyFileSync(cfg.asarOrigPath, cfg.asarPath) }
-    catch (e) { return { restored: false, reason: 'locked:' + e.code } }
+  const restore = () => {
+    try { copyAtomic(cfg.asarOrigPath, cfg.asarPath) }
+    catch { copyFileSync(cfg.asarOrigPath, cfg.asarPath) }
+    // 原件 (=出厂) 的头部哈希算得回来：还原 asar 后把 plist 哈希同步回去，否则启动时被完整性校验拒
+    const integ = planAsarIntegritySync(cfg, readFileSync(cfg.asarPath))
+    if (integ?.err) log.warn('ide: 还原后 AsarIntegrity 同步失败：' + integ.err)
+    else applyIntegritySync(integ)
+    return { restored: true }
   }
-  if (isMac && !cfg.rehearsal) {
-    const rg = resignBundle(cfg.appBundlePath, { why: 'ide-rollback' })
-    if (!rg.ok) log.warn('ide: 还原后重签失败 ' + (rg.error || rg.reason))
-  }
-  return { restored: true }
+  try { return restore() }
+  catch (e) { return { restored: false, reason: 'locked:' + e.code } }
 }

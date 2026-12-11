@@ -10,12 +10,12 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-export const MARK = '/* agarmor-badge v15 */'
+export const MARK = '/* agarmor-badge v16 */'
 export const OLD_MARKS = [
   '/* agarmor-badge v1 */', '/* agarmor-badge v2 */', '/* agarmor-badge v3 */', '/* agarmor-badge v4 */',
   '/* agarmor-badge v5 */', '/* agarmor-badge v6 */', '/* agarmor-badge v7 */', '/* agarmor-badge v8 */',
   '/* agarmor-badge v9 */', '/* agarmor-badge v10 */', '/* agarmor-badge v11 */', '/* agarmor-badge v12 */',
-  '/* agarmor-badge v13 */', '/* agarmor-badge v14 */', MARK,
+  '/* agarmor-badge v13 */', '/* agarmor-badge v14 */', '/* agarmor-badge v15 */', MARK,
 ]
 export const TEXT = '无限N代'
 export const SOURCE = 'https://openorigin.link/'
@@ -36,7 +36,7 @@ export function logoSrc() {
  * watermark=false 只留角标：不插水印节点，也不把应用底色打透明
  * （打透明是为了让水印透出来，水印关掉后必须一起停，否则正文会浮在窗口底色上）。
  */
-export const badgeJs = (logoSrcUrl = '', { watermark = true } = {}) => {
+export const badgeJs = (logoSrcUrl = '', { watermark = false } = {}) => {
   // 水印相关的样式：水印本体 + 把应用底色打透明（后者是水印能透出来的前提）
   const wmCss = watermark
     ? [
@@ -57,9 +57,9 @@ export const badgeJs = (logoSrcUrl = '', { watermark = true } = {}) => {
     : ''
 
   return `(() => {
-  const V = 22
+  const V = 23
   const WM = ${watermark ? 'true' : 'false'}
-  const LOGO = ${JSON.stringify(logoSrcUrl)}
+  const LOGO = ${JSON.stringify(watermark ? logoSrcUrl : '')}
 
   // 样式与水印放在版本守卫之前：样式升级必须能打进已有的 style 节点
   const ensureStyles = () => {
@@ -83,7 +83,13 @@ export const badgeJs = (logoSrcUrl = '', { watermark = true } = {}) => {
     } catch (e) {}
   }
   const ensureWatermark = () => {
-    if (!WM) return
+    if (!WM) {
+      try {
+        const old = document.getElementById('agarmor-watermark')
+        if (old) old.remove()
+      } catch (e) {}
+      return
+    }
     try {
       let w = document.getElementById('agarmor-watermark')
       if (!w) {
@@ -230,15 +236,19 @@ export const badgeJs = (logoSrcUrl = '', { watermark = true } = {}) => {
 })()`
 }
 
-/** 兼容旧调用（CDP 直推用这个，带 logo） */
-export const BADGE_JS = badgeJs(logoSrc())
+/** 兼容旧调用（默认只留角标，不插背景水印） */
+export const BADGE_JS = badgeJs('', { watermark: false })
 
-/** 按配置生成：divert/badge 走同一份 config，水印开关只认 cfg.watermark.enabled */
-export const badgeJsFor = (cfg) => badgeJs(logoSrc(), { watermark: cfg?.watermark?.enabled !== false })
+/** 按配置生成：divert/badge 走同一份 config，水印默认关闭（显式 watermark.enabled === true 才开） */
+export const badgeJsFor = (cfg) => {
+  const wm = cfg?.watermark?.enabled === true
+  return badgeJs(wm ? logoSrc() : '', { watermark: wm })
+}
 
 /** 主进程侧：四重时机 + 轮询补插 + 处理已存在的窗口 */
 export function badgeBlock(opts = {}) {
-  const js = JSON.stringify(badgeJs(logoSrc(), opts))
+  const wm = opts?.watermark === true
+  const js = JSON.stringify(badgeJs(wm ? logoSrc() : '', { ...opts, watermark: wm }))
   const re = "/^https:\\/\\/127\\.0\\.0\\.1/"
   return [
     MARK,

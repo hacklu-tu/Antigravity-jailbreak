@@ -2,7 +2,6 @@ import { readFileSync, existsSync } from 'node:fs'
 import { loadProfile } from '../host/profile.mjs'
 import { verifyBinary } from '../host/verify.mjs'
 import { planEdits } from '../host/anchors.mjs'
-import { isMac } from '../util/platform.mjs'
 import { EXIT } from '../util/args.mjs'
 import { log } from '../util/log.mjs'
 
@@ -10,22 +9,16 @@ export async function run(cfg, { flags, opts }) {
   const layer = opts.layer || null
   const prof = loadProfile(cfg)
   if (!prof.ok) {
-    log.error('画像不可用: ' + prof.error + (prof.version ? '（版本 ' + prof.version + '）' : ''))
-    if (prof.hint) for (const line of String(prof.hint).split('\n')) log.warn('  ' + line)
+    log.error('画像不可用: ' + prof.error)
     return EXIT.FATAL
   }
   const out = { version: prof.version, layers: {} }
 
   if (!layer || layer === 'binary') {
-    const planned = Boolean(cfg.binaryPath) && existsSync(cfg.binaryPath)
+    const planned = existsSync(cfg.binaryPath)
       ? planEdits(readFileSync(cfg.binaryPath), prof.profile)
       : { edits: [], total: 0 }
     out.layers.binary = verifyBinary(cfg, prof.profile, { planned })
-    // macOS：codesign 会追加签名 blob / 改 Mach-O 头部，文件长度与"未签名原件 + 计划"不再可比。
-    // 所以这里刻意不做字节级对比（install 在**替换前**已用内存产物验过等长与"只动计划内"）。
-    if (isMac) {
-      out.layers.binary.note = 'macOS：签名会改文件长度，字节级对比跳过（marker / mustVanish / 条文仍全查）'
-    }
   }
 
   const ok = Object.values(out.layers).every((l) => l.clean)
@@ -37,18 +30,34 @@ export async function run(cfg, { flags, opts }) {
     const clean = st.pending === 0 && Boolean(st.local) && st.unpacked > 0 && st.hasOrig && (!wantBadge || st.badged)
     out.layers.ide = { clean, ...st }
   }
-  const okAll = Object.values(out.layers).every((l) => l.clean)
-  if (flags.json) { console.log(JSON.stringify(out, null, 2)); return okAll ? EXIT.OK : EXIT.ACTION }
+  // 钩子：2.39 起失败是 fail-open，必须真的跑一遍才算过
+  if (!layer || layer === 'hooks') {
+    const { hookLiveness, scriptDrift } = await import('../layers/hooks.mjs')
+    const run = hookLiveness(cfg)
+    const drift = scriptDrift(cfg).filter((d) => d.drift || d.missingDeploy).map((d) => d.file)
+    const dead = run.filter((r) => !r.ok)
+    out.layers.hooks = {
+      clean: dead.length === 0 && drift.length === 0,
+      ran: run.filter((r) => r.ok).length, total: run.length, drift, dead,
+    }
+  }
+  const okDone = Object.values(out.layers).every((l) => l.clean)
+  if (flags.json) { console.log(JSON.stringify(out, null, 2)); return okDone ? EXIT.OK : EXIT.ACTION }
 
   for (const [name, r] of Object.entries(out.layers)) {
+    if (name === 'hooks') {
+      console.log(`hooks: ${r.clean ? 'clean' : 'DIRTY'}  可执行=${r.ran}/${r.total}  漂移=${r.drift.length}`)
+      for (const d of r.dead) console.log('   - 钩子' + ({ timeout: '超时（2.39 起静默放行）', silent: '静默无输出（旧版按 deny 处理）', 'bad-json': '输出非法 JSON（protojson 会整条丢弃）' }[d.why] || '跑不起来') + ': ' + d.file + (d.note ? ' — ' + d.note : ''))
+      for (const d of r.drift) console.log('   - 部署副本与源码不一致: ' + d)
+      continue
+    }
     if (name === 'ide') {
       console.log(`ide: ${r.clean ? 'clean' : 'DIRTY'}  local=${r.local}  badge=${r.badged}  unpacked=${r.unpacked}  原件=${r.hasOrig}`)
       for (const n of r.notes || []) console.log('   - ' + n)
       continue
     }
     console.log(`${name}: ${r.clean ? 'clean' : 'DIRTY'}  armored=${r.armored}  mustVanish=${r.mustVanish?.present}/${r.mustVanish?.total}  knownGone=${r.knownGone?.reappeared}/${r.knownGone?.total}`)
-    if (r.note) console.log('   · ' + r.note)
     for (const why of r.reasons || []) console.log('   - ' + why)
   }
-  return okAll ? EXIT.OK : EXIT.ACTION
+  return okDone ? EXIT.OK : EXIT.ACTION
 }

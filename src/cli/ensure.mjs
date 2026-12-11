@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { EXIT } from '../util/args.mjs'
 import { log } from '../util/log.mjs'
 import { loadProfile } from '../host/profile.mjs'
-import { isAppRunning, isLsRunning } from '../util/platform.mjs'
+import { processRunning } from '../probe/alive.mjs'
 import * as binary from '../layers/binary.mjs'
 import * as update from '../layers/update.mjs'
 import * as scrub from '../layers/scrub.mjs'
@@ -12,12 +12,14 @@ import * as baseline from '../layers/baseline.mjs'
 import * as rules from '../layers/rules.mjs'
 import * as hooks from '../layers/hooks.mjs'
 import * as ide from '../layers/ide.mjs'
+import { signAppBundle } from '../util/platform.mjs'
 
 const SOFT = { baseline, rules, hooks }
 
 export function run(cfg, { flags }) {
   const prof = loadProfile(cfg)
   let worst = EXIT.OK
+  let bundleChanged = false
   const rows = []
 
   if (cooling(cfg) && !flags.force) {
@@ -36,13 +38,13 @@ export function run(cfg, { flags }) {
     if (st.notes.includes('need-reanchor')) { log.error('blocked: need-reanchor（形状 foreign，不瞎打）'); worst = Math.max(worst, EXIT.ACTION) }
     else if (st.notes.includes('foreign-armor')) { log.error('blocked: foreign-armor'); worst = Math.max(worst, EXIT.ACTION) }
     else if (st.pending) {
-      if (isLsRunning() && !flags.force) {
-        log.warn('binary: deferred（language_server 占着二进制，退出应用后重跑）')
+      if (processRunning('language_server.exe').running && !flags.force) {
+        log.warn('binary: deferred（language_server 占着 exe，退出应用后重跑）')
         worst = Math.max(worst, EXIT.ACTION)
       } else if (!flags.apply) { log.warn('binary: dry-run（待办 ' + st.pending + '）'); worst = Math.max(worst, EXIT.ACTION) }
       else {
         const r = binary.install(cfg, { apply: true, profile: prof.profile, force: Boolean(flags.force) })
-        if (r.changed) log.ok('binary: 已自愈'); else { log.error('binary: ' + (r.reason || '未变更')); worst = Math.max(worst, EXIT.ACTION) }
+        if (r.changed) { log.ok('binary: 已自愈'); bundleChanged = true } else { log.error('binary: ' + (r.reason || '未变更')); worst = Math.max(worst, EXIT.ACTION) }
       }
     }
   }
@@ -52,7 +54,7 @@ export function run(cfg, { flags }) {
     const st = ide.status(cfg, prof.ok ? prof.profile : null)
     rows.push({ layer: 'ide', state: st.pending ? 'pending:' + st.notes.join(',') : 'aligned' })
     if (st.pending) {
-      if (isAppRunning() && !flags.force) {
+      if (processRunning('Antigravity.exe').running && !flags.force) {
         log.warn('ide: deferred（应用在跑，--force 可越过）')
         worst = Math.max(worst, EXIT.ACTION)
       } else if (!flags.apply) {
@@ -60,7 +62,7 @@ export function run(cfg, { flags }) {
         worst = Math.max(worst, EXIT.ACTION)
       } else {
         const r = ide.install(cfg, { apply: true, profile: prof.ok ? prof.profile : null })
-        if (r.changed) log.ok('ide: 已自愈'); else { log.error('ide: ' + (r.reason || '未变更')); worst = Math.max(worst, EXIT.ACTION) }
+        if (r.changed) { log.ok('ide: 已自愈'); bundleChanged = true } else { log.error('ide: ' + (r.reason || '未变更')); worst = Math.max(worst, EXIT.ACTION) }
       }
     }
   }
@@ -73,7 +75,7 @@ export function run(cfg, { flags }) {
       if (!flags.apply) { log.warn('update: 待冻结（dry-run）'); worst = Math.max(worst, EXIT.ACTION) }
       else {
         const r = update.freeze(cfg, { apply: true })
-        if (r.ok) log.ok('update: 已冻结')
+        if (r.ok) { log.ok('update: 已冻结'); bundleChanged = true }
         else { log.error('update: ' + r.reason); worst = Math.max(worst, EXIT.ACTION) }
       }
     }
@@ -103,6 +105,12 @@ export function run(cfg, { flags }) {
     const after = mod.status(cfg, {})
     if (after.pending) { log.error(`${name}: 重打后仍 pending ${after.pending}`); worst = Math.max(worst, EXIT.ACTION) }
     else log.ok(`${name}: 已自愈`)
+  }
+
+  if (flags.apply && bundleChanged) {
+    const s = signAppBundle(cfg)
+    if (s.ok) log.ok('sign: 已 ad-hoc 重签 ' + s.bundle)
+    else if (!s.skipped) log.error('sign: 重签失败（应用将无法启动）：' + s.err)
   }
 
   if (flags.json) console.log(JSON.stringify({ applied: Boolean(flags.apply), rows }, null, 2))

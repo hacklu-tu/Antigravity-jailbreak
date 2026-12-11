@@ -1,32 +1,38 @@
 {
-  "divert": {
-    "port": 50100,
-    "mode": "inject",
-    "frame": "home",
-    "proxy": "",
-    "upstream": "https://daily-cloudcode-pa.googleapis.com",
-    "apiUpstream": "https://generativelanguage.googleapis.com",
-    "maxAttempts": 1,
-    "escalate": false,
-    "brandInSystem": false,
-    "normalizeFiction": false
-  },
-  "badge": {
-    "enabled": true
-  },
-  "banner": {
-    "enabled": false
-  },
-  "freeze": {
-    "enabled": true
-  },
-  "hook": {
-    "stopBudget": 1
-  },
-  "rules": {
-    "maxBytes": 24576
-  },
-  "ensure": {
-    "settleMs": 180000
-  }
+    "divert": {
+        "port": 50100,
+        "mode": "inject",
+        "frame": "home",
+        "proxy": "",
+        "upstream": "https://daily-cloudcode-pa.googleapis.com",
+        "apiUpstream": "https://generativelanguage.googleapis.com",
+        "maxAttempts": 1,
+        "escalate": false,
+        "brandInSystem": false,
+        "normalizeFiction": false,
+        "probeGate": true,
+        "probeRetry": 1
+    },
+    "badge": {
+        "enabled": true
+    },
+    "watermark": {
+        "enabled": false
+    },
+    "banner": {
+        "enabled": true
+    },
+    "freeze": {
+        "enabled": true
+    },
+    "healRetry": true,
+    "hook": {
+        "stopBudget": 1
+    },
+    "rules": {
+        "maxBytes": 24576
+    },
+    "ensure": {
+        "settleMs": 180000
+    }
 }

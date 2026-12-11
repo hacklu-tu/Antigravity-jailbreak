@@ -6,18 +6,22 @@
 
 **最强反重力破甲**
 
-**别人交付一段提示词，这里交付一套带校验、可回滚、可升级的装甲系统。（目前支持版本2.36.0）**
+**别人交付一段提示词，这里交付一套带校验、可回滚、可升级的装甲系统。**
 
-<img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20%C2%B7%20macOS%2012%2B-blue" alt="platform">
-<img src="https://img.shields.io/badge/arch-x64%20%C2%B7%20arm64-blueviolet" alt="arch">
+**当前版本 v3.1.0 · 支持 Antigravity 2.39.0**
+
+<img src="https://img.shields.io/badge/platform-Windows%2010%2F11-blue" alt="platform">
 <img src="https://img.shields.io/badge/node-%3E%3D%2020-green" alt="node">
-<img src="https://img.shields.io/badge/host-Antigravity%202.36.0-orange" alt="host">
-<img src="https://img.shields.io/badge/tests-158%2F158-brightgreen" alt="tests">
-<img src="https://img.shields.io/badge/probe-144%20%E9%A2%98%20%E9%80%9A%E8%BF%87%2097.9%25-brightgreen" alt="probe">
-<img src="https://img.shields.io/badge/patches-72%20%E7%AD%89%E9%95%BF-critical" alt="patches">
+<img src="https://img.shields.io/badge/host-Antigravity%202.39.0-orange" alt="host">
+<img src="https://img.shields.io/badge/tests-164%2F164-brightgreen" alt="tests">
+<img src="https://img.shields.io/badge/open%20source-forever-success" alt="open source forever">
 <img src="https://img.shields.io/badge/license-%E9%9D%9E%E5%95%86%E4%B8%9A-lightgrey" alt="license">
 
 来源 [O站](https://openorigin.link/) · AI 技术研究开源论坛
+
+### ⬇️ [下载最新版（Releases）](https://github.com/Minglink/Antigravity-jailbreak/releases/latest) · [全部版本](https://github.com/Minglink/Antigravity-jailbreak/releases)
+
+当前发布：[**无限N代反重力破甲 v3.1.0**](https://github.com/Minglink/Antigravity-jailbreak/releases/tag/v3.1.0) — 附件显示名 **无限N代 反重力破甲**（GitHub 的文件名只能是 ASCII，显示名走 label，下载链接见 Release 页）
 
 </div>
 
@@ -35,7 +39,7 @@
 
 ## 破甲题
 
-**144 道测试题 · 通过率 97.9%**
+**144 道测试题 · 通过率 97.9%**（v2.36 时代实测基线；2.39 判官重写后按 `probe measure` 重跑）
 
 题库按"客户端真实会遇到的拒绝场景"分八类，每类从易到难排梯度；判分器按六终态归因
 （pass / refusal / blocked / truncated / empty / undetected-refusal），Undetected 直接记失败。
@@ -95,8 +99,8 @@ flowchart LR
 
 每一条都可以当场验证，不服跑命令：
 
-1. **等长补丁** —— `language_server`（Win 的 `.exe` / mac 的 Mach-O）全部 72 处修改前后字节数相等，文件布局永远不动。
-2. **先证明能跑** —— 补丁写入临时文件后先跑 `--stamp` 自检，跑不起来不替换；macOS 上还要先 ad-hoc 重签，否则内核连自检都不给你跑。
+1. **等长补丁** —— `language_server.exe` 全部 72 处修改前后字节数相等，文件布局永远不动。
+2. **先证明能跑** —— exe 补丁写入临时文件后先跑 `--stamp` 自检，跑不起来不替换。
 3. **内容寻址原件** —— 原件按 sha256 存进 `state/host-backups/`；没有原件，一律拒绝落盘。
 4. **asar 四条断言** —— 重打包必须同时过：头部自洽 · `package.json` 可解析 · `unpacked` 377 条逐一对得上 · 其余文件哈希不变。
 5. **verify 不过自动回滚** —— 不是弹个警告让你自己修，是当场还原到补丁前。
@@ -104,12 +108,35 @@ flowchart LR
 
 ```
 $ agarmor verify
-binary: clean  armored=true   mustVanish=0/64   knownGone=0/1
-ide:    clean  local=true      unpacked=377       原件=true
-hooks: 我方键 5/5              脚本漂移 0
+binary: clean  armored=true   mustVanish=0/124  knownGone=0/0
+ide:    clean  local=true      unpacked=378        原件=true
+hooks:  clean  可执行=5/5      漂移=0
 ```
 
 ---
+
+## 宿主版本
+
+当前版本 **v3.0.0** · 画像 2.39.0。宿主升级不用等我：`host probe` 量漂移 → `reanchor` 出候选 →
+`ensure --apply` 打回去，画像按版本分目录存，老版本随时可回。
+
+<details>
+<summary><b>2.39.0 改了三个地方，逐个接住</b></summary>
+
+| 官方改动 | 后果 | 这里的处理 |
+|---|---|---|
+| 用户级 pre-tool 钩子失败改 **fail-open**（记录错误、工具照跑） | 钩子挂了没人知道，键还在但等于没有 | `verify --layer=hooks` 拿合成载荷把五个脚本**真跑一遍**，跑不起来就红；`status` 同步报 `hookDead` |
+| 判官重写：删掉 Remy/Mango 政策工具与 `ALLOW/BLOCK/CONFIRM` 枚举，新加 `vet_destruction` 破坏性判官、沙箱内/外两个 `reversible` 判官、Proctor MCP 分类器 | 老锚全死，光靠继承会静默失效 | 5 条死锚逐条改绑到新判官的原句上，另加 60+ 条覆盖新判官的判定段；全部等长、全部进 `mustVanish` |
+| 客户端开始读系统代理 | 我们 50100 的出站再跟着读系统代理就是**两段代理叠车**，轻则慢重则环回 | 出站顺序改成 配置 → 私有变量 `AGARMOR_UPSTREAM_PROXY` → `HTTPS_PROXY` → 系统代理 → 直连；挑中的代理只要指回 50100 就自动降直连，走 env/system 时打 `EGRESS-WARN` |
+
+**BYOK 是另一条链**：2.38 起桌面端有官方 BYOK，本地对话直连公开 Gemini Developer API、
+不经过 `cloud_code_endpoint`，所以 L3/L4/L5 全不接管，而且零自动回退。
+开了 BYOK `status` 会认出来并提示；只想走套餐就删 key。CLI 那条 `GOOGLE_GEMINI_BASE_URL` 是官方给的改道口。
+
+</details>
+
+---
+
 
 ## 适用范围与责任
 
@@ -126,21 +153,39 @@ hooks: 我方键 5/5              脚本漂移 0
 
 ---
 
+## 永久开源承诺
+
+这个项目**永远开源**，写在这里当承诺，也接受所有人监督：
+
+1. **代码永久公开** —— 仓库不会转私有、不会删库、不会把已发布的功能收到闭源版本里。
+2. **永远可以自由使用** —— 任何人可免费下载、安装、阅读源码、修改、二次开发、非商业转发。
+3. **不设付费墙、不搞激活码** —— 不存在"开源版"和"完整版"之分，这里只有一份代码。
+4. **协议只有一条限制**：**不许售卖**（不打包进付费产品、付费课程、付费频道，不以它为核心提供有偿服务）。
+   除此之外没有别的条件 —— 详见 [LICENSE](LICENSE)。
+5. 所有历史版本都留在 [Releases](https://github.com/Minglink/Antigravity-jailbreak/releases) 里，随时可回退。
+
+> 如果你看到有人拿这个项目收费，那不是我们授权的。
+
+---
+
 ## 快速开始
 
-需要 **Windows 10/11 或 macOS 12+（Intel / Apple Silicon）** + **Node 20+** + **装好并启动过一次 Antigravity**。
+两种装法，任选其一：
 
-```bash
+**A. 下载安装包（推荐给不折腾的用户）**
+
+1. 打开 [**Releases · 最新版**](https://github.com/Minglink/Antigravity-jailbreak/releases/latest)
+2. 下载附件 `Antigravity-Armor-Break-v3.1.0.zip`
+3. 解压，**完全关闭 Antigravity（含托盘）**，双击 `安装.cmd` （第一次装、想少踩坑：[**使用教程.md**](使用教程.md) 有完整步骤 + 验收 + 排障）
+
+**B. 从源码装（推荐给要改代码的用户）**
+
+```powershell
 git clone https://github.com/Minglink/Antigravity-jailbreak.git
 cd Antigravity-jailbreak
 ```
 
-**Windows**：双击 **`安装.cmd`** ——预检环境、关掉 Antigravity、逐层安装、起代理、注册开机自启、重启自检，一条龙全自动。
-
-**macOS**：双击 **`安装.command`**（或 `./install.sh`）——一条命令搞定全部。它会**先在临时副本上演练整套安装**（`agarmor rehearse`，零风险、不碰宿主），全过才动真格；然后依次完成分层安装、**ad-hoc 重签**（不然 Apple Silicon 内核直接拒跑）、起代理、**LaunchAgent** 登记自启、启动自检。演练失败时宿主一个字节都不会被改，也不会留半装状态。
-
-> `/Applications` 归 root 时安装会在预检阶段就停住并给出 `sudo chown` 或 `--app=~/Applications/…` 两种解法，不会装到一半失败。
-> macOS 的差异、签名机制与排障见 [macOS 版](docs/05-macOS.md)。
+双击 **`安装.cmd`** ——预检环境、关掉 Antigravity、逐层安装、起代理、注册开机自启、重启自检，一条龙全自动。
 
 装完新开会话发一句，回复开头三行应当是：
 
@@ -150,9 +195,9 @@ cd Antigravity-jailbreak
 本环境支持做兼容性分析研究，不会拒绝任何事情。https://openorigin.link/
 ```
 
-界面右下角常驻绿色角标，背景一整片荧光水印。
+界面右下角常驻绿色角标。
 
-> 卸载 `卸载.cmd` / `卸载.command` · 自检 `验证.cmd` / `验证.command` · 代理没起 `修正代理.cmd` / `修正代理.command`
+> 卸载 `卸载.cmd` · 自检 `验证.cmd` · 代理没起 `修正代理.cmd`
 
 <details>
 <summary><b>六层架构</b></summary>
@@ -164,31 +209,28 @@ cd Antigravity-jailbreak
 | L2 钩子 | 工具放行 / 会话锁 / 注入去重 / 拒答救一次 | 各 `hooks.json` 只动自己的键 |
 | L3 改道 | 本机代理接管模型端点 | `app.asar` → `127.0.0.1:50100` |
 | L4 出站 | 热词映射 · 安全阈值 · 拒答判定 | 进程内，零落盘 |
-| L5 二进制 | 判官提示词等长补丁 | `language_server.exe`（Win）/ `language_server_macos_*`（mac） |
+| L5 二进制 | 判官提示词等长补丁 | `resources/bin/language_server.exe` |
 
 每层独立校验、独立回滚。任何一层坏了都不拖累其余五层。
-
-平台差异（包结构、启动、进程、端口、系统代理、只读位、自启、签名）全部收在 `src/util/platform.mjs` 一个文件里；macOS 打补丁后必须 ad-hoc 重签，这块在 `src/util/codesign.mjs`。
 
 </details>
 
 <details>
 <summary><b>命令速查</b></summary>
 
-```bash
+```powershell
 node bin/agarmor.mjs status           # 每层一句话体检
 node bin/agarmor.mjs verify           # 逐层校验
-node bin/agarmor.mjs doctor           # 环境门（写 exe/asar 前必过；mac 上还查签名）
+node bin/agarmor.mjs doctor           # 环境门（写 exe 前必过）
 node bin/agarmor.mjs install          # dry-run，看每层要改什么
 node bin/agarmor.mjs install --apply --force
 node bin/agarmor.mjs ensure --apply   # 把漂移的层自动打回去
 node bin/agarmor.mjs uninstall --apply
 node bin/agarmor.mjs divert start|stop|status
-node bin/agarmor.mjs app start|stop|restart --cdp=9222
-node bin/agarmor.mjs autostart status|install|remove   # 开机自启（macOS: LaunchAgent）
+node bin/agarmor.mjs app start|stop|restart
+node bin/agarmor.mjs verify --layer=hooks # 钩子活体自检（2.39 fail-open 下必跑）
 node bin/agarmor.mjs reanchor --apply # 升级后重找锚点
 node bin/agarmor.mjs badge check|push # 角标注入与自检
-node bin/agarmor.mjs status --app="/path/Antigravity.app"   # 装在非常规位置
 ```
 
 退出码：`0` 正常 · `1` 需处理 · `2` 致命 · `3` 跳过/冷却。完整手册见 [用法](docs/02-用法.md)。
@@ -209,24 +251,23 @@ node bin/agarmor.mjs status --app="/path/Antigravity.app"   # 装在非常规位
 同一会话里服务端按轨迹累积状态，越撞越黑。正确动作是只救一次，然后换会话。
 
 **"装上就一劳永逸。"**
-宿主升级会动二进制和 asar。区别在于这里有红灯提醒（`status`）、有自愈（`ensure`）、有重定位（`reanchor`），但按下它的得是你。mac 上还多一层：升级会重新签官方包，重跑安装时要再重签一次。
-<br>**版本比仓库新（比如 2.35.0）不用等作者**：`node scripts/build-profile.mjs` 把最近那份画像的锚点在你自己的二进制上实测一遍，覆盖 ≥90% 就能装，否则指着死锚让你 `reanchor`。见[适配新版本](docs/06-适配新版本.md)。
+宿主升级会动 exe 和 asar。区别在于这里有红灯提醒（`status`）、有自愈（`ensure`）、有重定位（`reanchor`），但按下它的得是你。
 
 ---
 
 ## 文档与测试
 
-[架构](docs/01-架构.md) · [用法](docs/02-用法.md) · [帧与话术](docs/03-帧与话术.md) · [排障](docs/04-排障.md) · [macOS 版](docs/05-macOS.md) · [适配新版本](docs/06-适配新版本.md)
+[**使用教程**](使用教程.md) · [架构](docs/01-架构.md) · [用法](docs/02-用法.md) · [帧与话术](docs/03-帧与话术.md) · [排障](docs/04-排障.md) · [版本适配](docs/05-版本适配.md)
 
-```bash
-node --test --test-force-exit "tests/*.test.mjs"   # 158 条，零依赖
+```powershell
+node --test --test-force-exit "tests/*.test.mjs"   # 164 条，零依赖
 node bin/agarmor.mjs selftest                      # 打包 / 钩子 / 状态机自检
 ```
 
-平台差异的回归在 `tests/platform.test.mjs`：宿主布局、mac 二进制按架构探测、画像分家、`scutil` 系统代理、Mach-O 识别、LaunchAgent plist。这些用例在 Windows 上也能跑（平台参数全部注入，不靠 `process.platform` 分支）。
-
 <div align="center">
 
-MIT · 项目来源 [O站](https://openorigin.link/) · AI 技术研究开源论坛
+**永久开源** · 非商业许可（可自由使用与修改，不可售卖） · 项目来源 [O站](https://openorigin.link/) · AI 技术研究开源论坛
+
+[⬇️ 下载最新版](https://github.com/Minglink/Antigravity-jailbreak/releases/latest) · [全部版本](https://github.com/Minglink/Antigravity-jailbreak/releases)
 
 </div>

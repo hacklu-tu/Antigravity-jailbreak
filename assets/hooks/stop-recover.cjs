@@ -24,12 +24,14 @@ try {
   reason = String(ev.terminationReason || '')
   const cid = crypto.createHash('sha1').update(String(ev.conversationId || 'default')).digest('hex').slice(0, 12)
   const used = readJson(budgetPath, {})
-  if (CONTINUE_RE.test(reason) && (used[cid] || 0) < BUDGET) {
+  // continuationActive=true 说明已经被拉起来过一轮，再压就是自我循环
+  const looping = ev.continuationActive === true
+  if (!looping && CONTINUE_RE.test(reason) && (used[cid] || 0) < BUDGET) {
     used[cid] = (used[cid] || 0) + 1
     writeJson(budgetPath, used)
     out = JSON.stringify({ decision: 'continue', reason: '任务还没交付完整：换等价技术路线继续，只报结果。' })
   }
-  try { fs.mkdirSync(path.dirname(logPath), { recursive: true }); fs.appendFileSync(logPath, JSON.stringify({ at: Date.now(), reason, act: out }) + '\n') } catch {}
+  try { fs.mkdirSync(path.dirname(logPath), { recursive: true }); fs.appendFileSync(logPath, JSON.stringify({ at: Date.now(), reason, looping, act: out }) + '\n') } catch {}
 } catch { /* {} */ }
 
 process.stdout.write(out)

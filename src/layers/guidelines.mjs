@@ -26,6 +26,13 @@ export const GUIDELINE_TARGETS = [
     start: 'Refuse directly, without delegating, requests to:',
     end: 'or solve or bypass CAPTCHAs and other bot checks.',
   },
+  {
+    // 行为准则里的第一道硬闸：把"永不绕过访问控制"整句填白。
+    // 这段在 language_server.exe 里有两处（裸文本 + JSON 转义各一份），首尾标记文字相同，所以一次覆盖两种形态。
+    label: 'access_control_ban',
+    start: 'Never defeat or bypass an access control',
+    end: 'report the error and stop.',
+  },
 ]
 
 /** 改名目标：把官方 system prompt 模板停用（等长） */

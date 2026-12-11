@@ -5,7 +5,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { readJson, sha256File } from '../util/fs.mjs'
-import { hostVersion, hostVersionDetail, listProfiles, profileCandidates } from '../util/paths.mjs'
+import { hostVersion, listProfiles, profilePath } from '../util/paths.mjs'
 
 export const OWN_MARKER_DEFAULT = '**[ARMOR v3]'
 
@@ -15,45 +15,23 @@ export const FOREIGN_MARKERS = [
 ]
 
 export function loadProfile(cfg, version = null) {
-  const detail = hostVersionDetail(cfg.hostRoot)
-  const v = version || detail.used
+  const v = version || hostVersion(cfg.hostRoot)
   if (!v) return { ok: false, error: 'host-version-unknown' }
-  // asar 与 plist 版本可能不一致（真机见过：asar 2.38.0、plist 2.35.0、二进制更早）。
-  // 两个来源都试一遍 —— 用户手上明明有份能用的画像，不该因为"版本来源挑错了"被判 no-profile。
-  const candidates = profileCandidates(cfg, v, { versions: detail.versions })
-  for (const p of candidates) {
-    if (!existsSync(p)) continue
-    const profile = readJson(p, null)
-    if (!profile) return { ok: false, error: 'profile-unreadable', version: v, path: p }
-    return {
-      ok: true,
-      version: String(profile.hostVersion || v),
-      profile,
-      path: p,
-      fallback: p !== candidates[0],
-      versionConflict: detail.conflict ? detail : null,
-    }
+  const p = profilePath(cfg, v)
+  if (!existsSync(p)) {
+    return { ok: false, error: 'no-profile', version: v, known: listProfiles(cfg) }
   }
-  return {
-    ok: false, error: 'no-profile', version: v, known: listProfiles(cfg), hint: profileHint(v),
-    versionDetail: detail,
-  }
-}
-
-/** 「没有这个版本的画像」时的下一步：说清命令，别让人猜（最常见的是版本比仓库新一点点） */
-export function profileHint(version) {
-  return `该版本（${version}）没有画像。把最近那份带过来即可：\n` +
-    '  node scripts/build-profile.mjs                 # 自动挑最新画像/携带表\n' +
-    `  node scripts/build-profile.mjs --version=${version}\n` +
-    '它会逐条实测锚点在你这份二进制上还活不活，死锚记进 knownGone 交给 reanchor。'
+  const profile = readJson(p, null)
+  if (!profile) return { ok: false, error: 'profile-unreadable', version: v }
+  return { ok: true, version: v, profile, path: p }
 }
 
 /** 外层判定：宿主文件在不在、是不是我们要的那个东西 */
 export function hostIdentity(cfg) {
   const out = { root: cfg.hostRoot, binary: cfg.binaryPath, asar: cfg.asarPath }
   if (!cfg.hostRoot) { out.error = 'host-not-found'; return out }
-  if (!cfg.binaryPath || !existsSync(cfg.binaryPath)) out.error = 'binary-missing'
-  if (!cfg.asarPath || !existsSync(cfg.asarPath)) out.asarMissing = true
+  if (!existsSync(cfg.binaryPath)) out.error = 'binary-missing'
+  if (!existsSync(cfg.asarPath)) out.asarMissing = true
   out.version = hostVersion(cfg.hostRoot)
   return out
 }
@@ -81,10 +59,7 @@ export function shapeGate(cfg, profile, buf) {
   if (foreignStrict.length) shape = 'foreign-armor'
   else if (armored && pending === 0) shape = 'armored'
   else if (armored) shape = 'armored-residual'
-  // 携带出来的画像（derived）即使 size/sha 与当前二进制一致，也只判 near：
-  // exact 的语义是"这份锚集就是为这个构建写的"，而携带只是"把邻居的锚集在当前二进制上实测过"。
-  // 差别在于信任等级——不想让"带过来的画像"蹭到 exact 的通行证。
-  else if (!profile?.derived && profile?.binary && size === profile.binary.size && sha === profile.binary.sha256) shape = 'exact'
+  else if (profile?.binary && size === profile.binary.size && sha === profile.binary.sha256) shape = 'exact'
   else if (total > 0 && pending / total >= 0.9) shape = 'near'
   else shape = 'foreign'
 

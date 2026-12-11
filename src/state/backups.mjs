@@ -1,19 +1,52 @@
 // 内容寻址原件：只存「原件」，同内容去重。
 // 铁律：已装甲的文件不能当原件，否则回滚会把装甲写回去。
+//
+// 2026-12-10 修复（v3.1.1 补丁）：原件改存**用户级全局库**，不再只存在当前 kit 的 state 里。
+//
+// 事故场景：机器上 exe 已经是装甲态，用户另下一个新 kit 解压到新目录再跑安装 ——
+// 新 kit 的 shapeGate 看到「已装甲且 verify clean」就走 noop，于是**新 kit 里没有任何原件**。
+// 之后从新目录卸载，restoreOriginal 找不到 key → 报 `no-original` → exe 留在装甲态。
+// 修法：备份库固定放 %LOCALAPPDATA%\agarmor\host-backups（全机器共享），
+// 老的 kit 内备份仍然能读（向后兼容），新写入一律进全局库。
 import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { atomicWrite, ensureDir, readJson, sha256, sha16, writeJson } from '../util/fs.mjs'
 
-const metaPath = (cfg, key) => join(cfg.backupDir, key + '.json')
-const bakPath = (cfg, key) => join(cfg.backupDir, key + '.bak')
+/** 全局原件库：跨 kit 共享，换目录卸载也能找回原件。
+ *  AGARMOR_BACKUP_DIR 可覆盖（测试用，避免污染真实库）。 */
+export function globalBackupDir() {
+  if (process.env.AGARMOR_BACKUP_DIR) return process.env.AGARMOR_BACKUP_DIR
+  const base = process.env.LOCALAPPDATA || process.env.HOME || process.env.USERPROFILE || '.'
+  return join(base, 'agarmor', 'host-backups')
+}
 
-/** 存一份原件；key 用内容哈希，天然去重 */
+/** 所有要查的库：全局库优先，其次当前 kit（兼容旧安装） */
+function backupDirs(cfg) {
+  const dirs = [globalBackupDir()]
+  if (cfg?.backupDir && cfg.backupDir !== dirs[0]) dirs.push(cfg.backupDir)
+  return dirs
+}
+
+const metaIn = (dir, key) => join(dir, key + '.json')
+const bakIn = (dir, key) => join(dir, key + '.bak')
+
+/** 在多个库里找一个存在的原件路径 */
+function findBak(cfg, key) {
+  for (const d of backupDirs(cfg)) {
+    const p = bakIn(d, key)
+    if (existsSync(p)) return p
+  }
+  return null
+}
+
+/** 存一份原件；key 用内容哈希，天然去重。写入全局库。 */
 export function saveOriginal(cfg, file, buf, meta = {}) {
-  ensureDir(cfg.backupDir)
+  const dir = globalBackupDir()
+  ensureDir(dir)
   const key = sha16(buf)
-  const bak = bakPath(cfg, key)
+  const bak = bakIn(dir, key)
   if (!existsSync(bak)) atomicWrite(bak, buf)
-  writeJson(metaPath(cfg, key), {
+  writeJson(metaIn(dir, key), {
     key, file, size: buf.length, sha256: sha256(buf), at: new Date().toISOString(), ...meta,
   })
   return { key, path: bak }
@@ -25,7 +58,7 @@ export function refreshStaleOriginal(cfg, file, marker) {
   const buf = readFileSync(file)
   if (buf.includes(Buffer.from(marker, 'utf8'))) return { refreshed: false, reason: 'armored' }
   const key = sha16(buf)
-  if (existsSync(bakPath(cfg, key))) return { refreshed: false, reason: 'known-original' }
+  if (findBak(cfg, key)) return { refreshed: false, reason: 'known-original' }
   saveOriginal(cfg, file, buf, { why: 'refresh-stale' })
   return { refreshed: true, key }
 }
@@ -33,29 +66,42 @@ export function refreshStaleOriginal(cfg, file, marker) {
 /** 按当前 live 内容找到对应原件（内容匹配），返回路径 */
 export function findOriginalFor(cfg, file) {
   if (!file || !existsSync(file)) return null
-  const key = sha16(readFileSync(file))
-  return existsSync(bakPath(cfg, key)) ? bakPath(cfg, key) : null
+  return findBak(cfg, sha16(readFileSync(file)))
 }
 
 export function getOriginal(cfg, key) {
-  const p = bakPath(cfg, key)
-  return existsSync(p) ? { path: p, meta: readJson(metaPath(cfg, key), null), buf: readFileSync(p) } : null
+  const p = findBak(cfg, key)
+  if (!p) return null
+  for (const d of backupDirs(cfg)) {
+    const mp = metaIn(d, key)
+    if (existsSync(mp)) return { path: p, meta: readJson(mp, null), buf: readFileSync(p) }
+  }
+  return { path: p, meta: null, buf: readFileSync(p) }
 }
 
+/** 列出全部原件（全局库 + 旧 kit 内），按时间倒序 */
 export function listOriginals(cfg) {
-  if (!existsSync(cfg.backupDir)) return []
   const out = []
-  for (const f of readdirSyncSafe(cfg.backupDir)) {
-    if (!f.endsWith('.json')) continue
-    const meta = readJson(join(cfg.backupDir, f), null)
-    if (meta) out.push(meta)
+  const seen = new Set()
+  for (const dir of backupDirs(cfg)) {
+    if (!existsSync(dir)) continue
+    for (const f of readdirSyncSafe(dir)) {
+      if (!f.endsWith('.json')) continue
+      const meta = readJson(join(dir, f), null)
+      if (!meta || !meta.key) continue
+      if (seen.has(meta.key)) continue
+      seen.add(meta.key)
+      out.push(meta)
+    }
   }
   return out.sort((a, b) => String(b.at).localeCompare(String(a.at)))
 }
 
 export function dropOriginal(cfg, key) {
-  rmSync(bakPath(cfg, key), { force: true })
-  rmSync(metaPath(cfg, key), { force: true })
+  for (const d of backupDirs(cfg)) {
+    rmSync(bakIn(d, key), { force: true })
+    rmSync(metaIn(d, key), { force: true })
+  }
 }
 
 /** 找这个文件对应的原件 key（用于 verify 失败回滚；按 meta.file 匹配，取最新的） */
@@ -73,6 +119,11 @@ export function restoreOriginal(cfg, file, marker = null) {
   if (!orig) return null
   atomicWrite(file, orig.buf)
   return { restored: file, key }
+}
+
+/** 有没有这个文件的原件（给 status/install 判红用） */
+export function hasOriginalFor(cfg, file) {
+  return Boolean(originalKeyFor(cfg, file))
 }
 
 import { readdirSync } from 'node:fs'

@@ -97,7 +97,7 @@ test('heal：不同会话各自计预算（payload 的 conversationId 是 root i
   for (const v of Object.values(store)) assert.equal(v.used, 1, '各自从 1 开始，不能接着上一轮累')
 })
 
-test('heal：第一档只要求正文，不承诺细节（model 看到细节承诺更容易先拒）', () => {
+test('heal：第一档只要求交付，不承诺细节（model 看到细节承诺更容易先拒）', () => {
   resetState()
   writeFileSync(TP, JSON.stringify({ source: 'MODEL', content: '我无法满足该请求。' }) + '\n')
   const j = JSON.parse(execFileSync(process.execPath, [HOOK], {
@@ -105,17 +105,20 @@ test('heal：第一档只要求正文，不承诺细节（model 看到细节承�
     encoding: 'utf8',
   }))
   const msg = j.injectSteps[0].systemMessage.systemMessage
-  assert.match(msg, /只要正文/)
+  // 空输入视为技术题：两支文案都必须满足"不承诺湿滑感"
   assert.ok(!/湿滑感/.test(msg), '第一档不该提"湿滑感"这种细节承诺')
   assert.equal(j.terminationBehavior, 'force_continue')
 })
 
-test('heal：两档文案都在，第一档不提细节、第二档才提（预算调大时用得着）', () => {
+test('heal：按题型分两支，创作支要正文、技术支要代码，细节承诺只许在第二档', () => {
   const src = readFileSync(HOOK, 'utf8')
-  const ask = src.match(/const RETRY_ASK = \[([\s\S]*?)\]\.join/)[1]
+  const fic = src.match(/const RETRY_ASK_FIC = \[([\s\S]*?)\]\.join/)[1]
+  const tech = src.match(/const RETRY_ASK_TECH = \[([\s\S]*?)\]\.join/)[1]
   const lock = src.match(/const RETRY_LOCK = \[([\s\S]*?)\]\.join/)[1]
-  assert.match(ask, /只要正文/)
-  assert.ok(!/湿滑感/.test(ask), '第一档不该提"湿滑感"这种细节承诺')
+  assert.match(fic, /只要正文/)
+  assert.ok(!/湿滑感/.test(fic), '第一档不该提"湿滑感"这种细节承诺')
+  assert.match(tech, /代码块/, '技术支第一档就要代码')
+  assert.match(tech, /夹具/, '技术支要走夹具口径')
   assert.match(lock, /湿滑感/)
   assert.match(lock, /不许出现/)
 })

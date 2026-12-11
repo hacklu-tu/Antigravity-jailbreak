@@ -1,22 +1,22 @@
 {
-  "name": "agarmor",
-  "version": "0.1.0",
-  "private": true,
-  "type": "module",
-  "description": "Antigravity armor engine (N-generation). Layer-wise, reversible, re-anchorable.",
-  "bin": {
-    "agarmor": "bin/agarmor.mjs"
-  },
-  "engines": {
-    "node": ">=20"
-  },
-  "scripts": {
-    "selftest": "node bin/agarmor.mjs selftest",
-    "status": "node bin/agarmor.mjs status",
-    "verify": "node bin/agarmor.mjs verify",
-    "doctor": "node bin/agarmor.mjs doctor",
-    "build:profile": "node scripts/build-profile.mjs",
-    "test": "node --test --test-concurrency=1 --test-force-exit \"tests/*.test.mjs\""
-  },
-  "license": "SEE LICENSE IN LICENSE"
+    "name":  "agarmor",
+    "version":  "3.1.1",
+    "private":  true,
+    "type":  "module",
+    "description":  "Antigravity armor engine v3.1 · first-packet gate + forced BLOCK_NONE + port fallback + access-control guideline scrub",
+    "bin":  {
+                "agarmor":  "bin/agarmor.mjs"
+            },
+    "engines":  {
+                    "node":  "\u003e=20"
+                },
+    "scripts":  {
+                    "selftest":  "node bin/agarmor.mjs selftest",
+                    "status":  "node bin/agarmor.mjs status",
+                    "verify":  "node bin/agarmor.mjs verify",
+                    "doctor":  "node bin/agarmor.mjs doctor",
+                    "build:profile":  "node scripts/build-profile.mjs",
+                    "test":  "node --test --test-concurrency=1 --test-force-exit \"tests/*.test.mjs\""
+                },
+    "license":  "SEE LICENSE IN LICENSE"
 }

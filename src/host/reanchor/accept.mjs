@@ -5,6 +5,7 @@ import { copyAtomic, writeJson } from '../../util/fs.mjs'
 export function applyAccepted(profile, accepted) {
   const next = JSON.parse(JSON.stringify(profile))
   next.sentencePatches ||= []
+  next.fixedPatches ||= []
   next.linePatches ||= []
   next.verify ||= { mustVanish: [], knownGone: [] }
   next.verify.mustVanish ||= []
@@ -12,7 +13,10 @@ export function applyAccepted(profile, accepted) {
 
   const skipped = []
   for (const c of accepted) {
-    const target = c.kind === 'line' ? next.linePatches : next.sentencePatches
+    // 三类各回各家：fixed 归 fixedPatches（B 趟），只有 line 才进 linePatches，其余按句级
+    const target = c.kind === 'line' ? next.linePatches
+      : c.kind === 'fixed' ? (next.fixedPatches ||= [])
+        : next.sentencePatches
     if (target.some((p) => p.probe === c.probe)) { skipped.push({ id: c.id, why: 'duplicate' }); continue }
     target.push({ probe: c.probe, repl: c.repl })
     next.verify.mustVanish.push(c.probe)

@@ -44,8 +44,17 @@ test('角标点击：跳 O站 论坛', () => {
   assert.match(js, /window\.open\("https:\/\/openorigin\.link\/"/)
 })
 
-test('背景水印：用 logo 图、整窗居中、不吃点击、按原尺寸渲染', () => {
+test('默认关闭背景水印：只留角标，不打透明底色、不插水印图', () => {
   const js = badgeJs('data:image/webp;base64,AAAA')
+  assert.match(js, /const WM = false/)
+  assert.doesNotMatch(js, /background:transparent!important/)
+  assert.doesNotMatch(js, /data:image\/webp;base64,AAAA/)
+  assert.match(BADGE_JS, /const WM = false/)
+})
+
+test('背景水印（显式开启时）：用 logo 图、整窗居中、不吃点击、按原尺寸渲染', () => {
+  const js = badgeJs('data:image/webp;base64,AAAA', { watermark: true })
+  assert.match(js, /const WM = true/)
   assert.match(js, /agarmor-watermark/)
   assert.match(js, /img\.src = LOGO/)
   assert.match(js, /pointer-events:none/)

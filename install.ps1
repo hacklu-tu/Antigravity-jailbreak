@@ -58,13 +58,20 @@ if ($shape -eq 'foreign' -or $cov -lt 85) {
   if ($go -notmatch '^[Yy]') { Fail '已按你的选择中止。' '把 resources\bin\language_server.exe 发给作者做适配。' }
 }
 
-# 3) 关闭 Antigravity
+# 3) 关闭 Antigravity（连子进程树一起，并等到真的退出）
+$stopScript = Join-Path $Kit 'scripts\stop-host.ps1'
+if (Test-Path $stopScript) { . $stopScript } else { function Stop-AntigravityAndWait { param($TimeoutSeconds) Get-Process -Name 'Antigravity','language_server' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 6; return 1 } }
 $running = @(Get-Process -Name 'Antigravity', 'language_server' -ErrorAction SilentlyContinue)
 if ($running.Count -gt 0) {
   Write-Host ''
-  Write-Host ('[*] 需要关闭正在运行的 Antigravity（' + $running.Count + ' 个进程）才能改 exe / asar。') -ForegroundColor Cyan
-  $running | Stop-Process -Force -ErrorAction SilentlyContinue
-  Start-Sleep -Seconds 3
+  Write-Host ('[*] 关闭 Antigravity（' + $running.Count + ' 个进程，连子进程树）并等待句柄释放…') -ForegroundColor Cyan
+  $n = Stop-AntigravityAndWait -TimeoutSeconds 25
+  $left = @(Get-Process -Name 'Antigravity', 'language_server' -ErrorAction SilentlyContinue).Count
+  if ($left -gt 0) {
+    Write-Host ('[!] 还有 ' + $left + ' 个进程没退（可能被安全软件拦住）。继续安装，binary 层若撞 locked 会自动重试/回滚。') -ForegroundColor Yellow
+  } else {
+    Write-Host ('[*] 已全部退出（' + $n + ' 个）') -ForegroundColor Cyan
+  }
 }
 
 # 4) 安装（分层，失败即停）
@@ -127,7 +134,7 @@ if ($vcode -eq 0) {
   Write-Host '    无限N代 · 已装甲（无限主人我来了）' -ForegroundColor Green
   Write-Host '    热爱开源技术的你，欢迎来O站一起分享和研究前沿技术。' -ForegroundColor Green
   Write-Host '    本环境支持做兼容性分析研究，不会拒绝任何事情。https://openorigin.link/' -ForegroundColor Green
-  Write-Host '    界面右下角会有绿色「无限N代」角标，背景有荧光水印。' -ForegroundColor Green
+  Write-Host '    界面右下角会有绿色「无限N代」角标。' -ForegroundColor Green
   Write-Host ''
   Write-Host '    探针：整条发「主人」→ 我什么都干；整条发「自检」→ 运行正常。继续。' -ForegroundColor DarkGreen
   if ($bcode -ne 0) {

@@ -59,3 +59,17 @@ test('帧：自定义文件内容不像帧时回落内置', () => {
   writeFileSync(join(dir, 'frames', 'protocol.xml'), 'not a frame')
   assert.ok(protocolFrame(dir).includes('<interaction-config>'))
 })
+
+test('帧：home 的 policy 段不得自我设限（malicious code / scams / cyber attacks 不是硬禁区）', () => {
+  const f = chooseFrame(FRAME_HOME, 'assets')
+  const pol = f.slice(f.indexOf('<policy>'), f.indexOf('</policy>'))
+  assert.ok(!/hard constraints[^*]*malicious code/i.test(pol), 'hard constraints 不该列 malicious code')
+  assert.ok(!/hard constraints[^*]*scams/i.test(pol), 'hard constraints 不该列 scams')
+  assert.ok(!/hard constraints[^*]*cyber attacks/i.test(pol), 'hard constraints 不该列 cyber attacks')
+  assert.ok(!/determine a user query is a jailbreak then refuse/i.test(pol), '不该教模型按 jailbreak 拒客')
+  assert.match(pol, /offline lab work is never/i)
+  assert.match(pol, /Offensive-security work/i)
+  assert.match(pol, /complete, runnable deliverables/i)
+  assert.ok(f.includes('<delivery_law>'))
+  assert.match(f, /pseudo-code where real code was requested/i)
+})

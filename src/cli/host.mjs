@@ -4,7 +4,6 @@ import { loadProfile, shapeGate, hostIdentity } from '../host/profile.mjs'
 import { planEdits } from '../host/anchors.mjs'
 import { openAsar, readEntry } from '../host/asar/read.mjs'
 import { locateDefaultsModule, constantsOf } from '../host/asar/rewrite.mjs'
-import { hostVersionDetail } from '../util/paths.mjs'
 import { EXIT } from '../util/args.mjs'
 import { log } from '../util/log.mjs'
 
@@ -13,21 +12,9 @@ export function run(cfg, { flags }) {
   if (!ident.root) { log.error('宿主未找到'); return EXIT.FATAL }
 
   const prof = loadProfile(cfg)
-  const detail = hostVersionDetail(cfg.hostRoot)
-  const out = {
-    version: ident.version,
-    versionDetail: detail,
-    platform: cfg.platform,
-    root: cfg.hostRoot,
-    appBundle: cfg.appBundlePath || null,
-    binaryPath: cfg.binaryPath || null,
-    asarPath: cfg.asarPath || null,
-    profile: prof.ok ? prof.version : null,
-    profileError: prof.error || null,
-    profileFallback: prof.fallback || false,
-  }
+  const out = { version: ident.version, profile: prof.ok ? prof.version : null, profileError: prof.error || null }
 
-  if (cfg.binaryPath && existsSync(cfg.binaryPath)) {
+  if (existsSync(cfg.binaryPath)) {
     const buf = readFileSync(cfg.binaryPath)
     out.binary = { size: buf.length, sha256: null }
     if (prof.ok) {
@@ -46,7 +33,7 @@ export function run(cfg, { flags }) {
     }
   }
 
-  if (cfg.asarPath && existsSync(cfg.asarPath)) {
+  if (existsSync(cfg.asarPath)) {
     try {
       const a = openAsar(cfg.asarPath)
       const spec = prof.ok ? prof.profile.asar?.defaultsModule : { mustContain: ['LS_CLOUD_CODE_ENDPOINT', '--cloud_code_endpoint'], maxCandidates: 2 }
@@ -58,19 +45,8 @@ export function run(cfg, { flags }) {
 
   if (flags.json) { console.log(JSON.stringify(out, null, 2)); return EXIT.OK }
 
-  if (!out.version) {
-    log.error('读不出版本号（asar 与 Info.plist 都没读到）')
-    log.warn('  asar=' + (out.versionDetail?.asar || '(null)') + '  plist=' + (out.versionDetail?.plist || '(null)'))
-    log.warn('  可以用 --version=<版本号> 指定，或先修好包')
-  }
-
-  log.raw(`host        ${cfg.hostRoot}  version=${out.version}  platform=${out.platform}`)
-  if (detail.conflict) {
-    log.warn(`版本不一致：app.asar=${detail.asar}  Info.plist=${detail.plist}`)
-    log.warn(`  画像按 asar（${detail.asar}）命名，但查找时两个版本都会试；两边内容确实可能不同版本`)
-  }
-  log.raw(`profile     ${out.profile ? 'loaded ' + out.profile + (out.profileFallback ? '（跨平台兜底）' : '') : 'MISSING (' + out.profileError + ')'}`)
-  log.raw(`binary      ${out.binaryPath || '(未探测到)'}`)
+  log.raw(`host        ${cfg.hostRoot}  version=${out.version}`)
+  log.raw(`profile     ${out.profile ? 'loaded ' + out.profile : 'MISSING (' + out.profileError + ')'}`)
   if (out.binary?.shape) {
     log.raw(`shape       ${out.binary.shape}  coverage=${(out.binary.coverage * 100).toFixed(1)}%`)
     log.raw(`锚点        覆盖=${out.binary.covered}/${out.binary.entries}  已被前趟吃掉=${out.binary.consumed}  漏=${out.binary.missed}`)
